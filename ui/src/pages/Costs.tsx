@@ -13,6 +13,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   hidesCompanySection,
   type BudgetPolicySummary,
+  type BudgetPolicyUpsertInput,
   type CostByAgentModel,
   type CostByBiller,
   type CostByProviderModel,
@@ -28,6 +29,7 @@ import { agentsApi } from "../api/agents";
 import { BillerSpendCard } from "../components/BillerSpendCard";
 import { BudgetIncidentCard } from "../components/BudgetIncidentCard";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
+import { SubscriptionWindowBudgets } from "../components/SubscriptionWindowBudgets";
 import { EmptyState } from "../components/EmptyState";
 import { FinanceBillerCard } from "../components/FinanceBillerCard";
 import { FinanceKindCard } from "../components/FinanceKindCard";
@@ -607,7 +609,7 @@ export function Costs({
       previous as ProviderQuotaResult[] | undefined,
       incoming as ProviderQuotaResult[],
     ),
-    enabled: !!selectedCompanyId && activeMainTab === "providers",
+    enabled: !!selectedCompanyId && (activeMainTab === "providers" || activeMainTab === "budgets"),
     refetchInterval: 300_000,
     staleTime: 60_000,
   });
@@ -788,11 +790,18 @@ export function Costs({
   const topFinanceEvents = (financeBreakdown?.events ?? []) as FinanceEvent[];
   const budgetPolicies = budgetData?.policies ?? [];
   const activeBudgetIncidents = budgetData?.activeIncidents ?? [];
-  const budgetPoliciesByScope = useMemo(() => ({
-    company: budgetPolicies.filter((policy) => policy.scopeType === "company"),
-    agent: budgetPolicies.filter((policy) => policy.scopeType === "agent"),
-    project: budgetPolicies.filter((policy) => policy.scopeType === "project"),
-  }), [budgetPolicies]);
+  const subscriptionBudgetPolicies = useMemo(
+    () => budgetPolicies.filter((policy) => policy.metric === "subscription_percent"),
+    [budgetPolicies],
+  );
+  const budgetPoliciesByScope = useMemo(() => {
+    const billed = budgetPolicies.filter((policy) => policy.metric !== "subscription_percent");
+    return {
+      company: billed.filter((policy) => policy.scopeType === "company"),
+      agent: billed.filter((policy) => policy.scopeType === "agent"),
+      project: billed.filter((policy) => policy.scopeType === "project"),
+    };
+  }, [budgetPolicies]);
   const budgetPolicyById = useMemo(
     () => new Map(budgetPolicies.map((policy) => [policy.policyId, policy])),
     [budgetPolicies],
@@ -1212,7 +1221,7 @@ export function Costs({
                 <CardHeader className="px-5 pt-5 pb-3">
                   <CardTitle className="text-base">Budget control plane</CardTitle>
                   <CardDescription>
-                    Hard-stop spend limits for agents and projects. Provider subscription quota stays separate and appears under Providers.
+                    Hard-stop spend limits for agents and projects, plus subscription usage limits that defer new runs until the provider window resets.
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="grid gap-3 px-5 pb-5 pt-0 md:grid-cols-4">
@@ -1278,6 +1287,19 @@ export function Costs({
                   </div>
                 </div>
               ) : null}
+
+              <SubscriptionWindowBudgets
+                companyId={companyId}
+                companyName={selectedCompany?.name ?? "Organization"}
+                policies={subscriptionBudgetPolicies}
+                quotaResults={quotaData ?? []}
+                isSaving={policyMutation.isPending}
+                onSave={({ windowKind, amount }) =>
+                  policyMutation.mutate({
+                    summary: { scopeType: "company", scopeId: companyId, metric: "subscription_percent", windowKind },
+                    changes: { amount },
+                  })}
+              />
 
               <div className="space-y-5">
                 {(["company", "agent", "project"] as const).map((scopeType) => {

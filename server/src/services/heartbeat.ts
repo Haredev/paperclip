@@ -5,6 +5,7 @@ import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-
 import { endStorageOutageWaitOn, reportStorageOutageWaitsTo, runInOwnStorageScope } from "../storage/storage-unavailable.js";
 import { createStorageWaitNotice } from "./heartbeat/storage-wait-notice.js";
 import { createStalledQueuedRunCancel } from "./heartbeat/stalled-queued-run.js";
+import { subscriptionWindowGateService } from "./subscription-window-gate.js";
 import { resolveProviderApiPlacement } from "./native-runtime/provider-api-placement.js";
 import { isProcessRunAdmissionClosed } from "./heartbeat/run-admission.js";
 import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHECK_MS, type RunStartHandover } from "./run-start-handover.js";
@@ -855,6 +856,8 @@ export interface HeartbeatServiceOptions {
   runStartHandover?: Pick<RunStartHandover, "isYielding" | "refreshIfStale">;
   /** Test seam before the atomic native runtime handoff. */
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
+  /** Subscription window gate override (tests inject a fixed quota snapshot). */
+  subscriptionWindowGate?: Pick<ReturnType<typeof subscriptionWindowGateService>, "evaluate">;
   /** Test seam immediately before the durable chat-control admission check. */
   beforeChatControlRecoveryCheck?: (input: {
     runId: string;
@@ -1088,6 +1091,8 @@ export function heartbeatService(
     if (failed?.status === "rejected") throw failed.reason;
   });
   const budgets = budgetService(db, budgetHooks);
+  const subscriptionWindowGate =
+    options.subscriptionWindowGate ?? subscriptionWindowGateService(db);
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
@@ -1400,6 +1405,7 @@ export function heartbeatService(
     onClaimedRunPrefetch: (claimedRun, claimedAgent) => {
       claimedRunPrefetchCache.capture(claimedRun, claimedAgent);
     },
+    subscriptionWindowGate,
     canStartNewExternalBotWork: async agent => {
       if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "grok_bot") return true;
       const aiConnection = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
