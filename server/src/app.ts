@@ -158,6 +158,7 @@ import { createClaimLeaseExpiryWorker } from "./services/headless-task-queue.js"
 import { createManagedChannelPoolWorker } from "./services/headless-channel-admin.js";
 import { createScheduledBoardPostsWorker } from "./services/headless-events-schedules-interactions.js";
 import { linkPreviewRoutes } from "./routes/link-previews.js";
+import { projectFileRoutes } from "./routes/project-files.js"; // Fork (Haredev)
 import { issueTreeControlRoutes } from "./routes/issue-tree-control.js";
 import { fileResourceRoutes } from "./routes/file-resources.js";
 import { createRemoteWorkspaceFiles } from "./services/remote-workspace-files.js";
@@ -988,6 +989,7 @@ export async function createApp(
   apiDispatch.use(projectToolRoutes(db));
   apiDispatch.use(taskWorkspaceRoutes(db));
   apiDispatch.use(projectRoutes(db), { scopeMiddlewareToRoutes: true });
+  apiDispatch.use(projectFileRoutes(db), { scopeMiddlewareToRoutes: true }); // Fork (Haredev): project Files tab
   apiDispatch.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
   apiDispatch.use(fileResourceRoutes(db, { remoteFiles: createRemoteWorkspaceFiles(db, {
     environmentRuntime: environmentRuntimeService(db, { pluginWorkerManager: workerManager }),
