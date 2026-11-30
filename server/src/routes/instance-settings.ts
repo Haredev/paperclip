@@ -253,6 +253,19 @@ export function instanceSettingsRoutes(
           }),
         ),
       );
+      // Switching subscription limit enforcement off frees the runs the gate
+      // already deferred: the sweep makes them due and promotes them now
+      // rather than at their window reset. Best effort; the setting is saved.
+      if (
+        req.body.enforceSubscriptionUsageLimits === false
+        && updated.general.enforceSubscriptionUsageLimits === false
+      ) {
+        void Promise.resolve()
+          .then(() => heartbeat.promoteDueScheduledRetries())
+          .catch((err) => {
+            logger.error({ err }, "failed to release subscription-window deferred runs after settings change");
+          });
+      }
       res.json(updated.general);
     },
   );

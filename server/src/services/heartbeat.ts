@@ -857,7 +857,8 @@ export interface HeartbeatServiceOptions {
   /** Test seam before the atomic native runtime handoff. */
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
   /** Subscription window gate override (tests inject a fixed quota snapshot). */
-  subscriptionWindowGate?: Pick<ReturnType<typeof subscriptionWindowGateService>, "evaluate">;
+  subscriptionWindowGate?: Pick<ReturnType<typeof subscriptionWindowGateService>, "evaluate">
+    & Partial<Pick<ReturnType<typeof subscriptionWindowGateService>, "releaseDeferredRunsIfUnenforced">>;
   /** Test seam immediately before the durable chat-control admission check. */
   beforeChatControlRecoveryCheck?: (input: {
     runId: string;
@@ -1091,8 +1092,19 @@ export function heartbeatService(
     if (failed?.status === "rejected") throw failed.reason;
   });
   const budgets = budgetService(db, budgetHooks);
-  const subscriptionWindowGate =
+  const subscriptionWindowGate: NonNullable<HeartbeatServiceOptions["subscriptionWindowGate"]> =
     options.subscriptionWindowGate ?? subscriptionWindowGateService(db);
+  // With the instance-wide subscription limit switch off, runs the gate
+  // deferred earlier are made due before each sweep so they are promoted now
+  // instead of at the window reset. A failure here must not stop the sweep.
+  async function promoteDueScheduledRetries(now = new Date()) {
+    try {
+      await subscriptionWindowGate.releaseDeferredRunsIfUnenforced?.(now);
+    } catch (err) {
+      logger.warn({ err }, "failed to release subscription-window deferred runs; continuing the retry sweep");
+    }
+    return promoteDueScheduledRetriesBase(now);
+  }
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
@@ -1134,7 +1146,7 @@ export function heartbeatService(
     finalizeAiConnectionBusyDeferral,
     finalizeWorkspaceBusyDeferral,
     finalizeAgentDirectoryBusyDeferral,
-    promoteDueScheduledRetries,
+    promoteDueScheduledRetries: promoteDueScheduledRetriesBase,
     nextScheduledRetryAt,
     retryScheduledRetryNow,
     scheduleBoundedRetry,

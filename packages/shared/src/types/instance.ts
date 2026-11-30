@@ -30,6 +30,14 @@ export type InstanceExecutionMode = "kubernetes" | "any";
 
 export interface InstanceGeneralSettings {
   censorUsernameInLogs: boolean;
+  /**
+   * Instance-wide switch for the subscription window gate. On (default): a
+   * `subscription_percent` budget policy defers new runs and skips timer
+   * heartbeats once the provider window reaches its limit. Off: the gate never
+   * holds a run, so agents keep running past the threshold and may exhaust the
+   * subscription. Money budgets and provider errors are unaffected.
+   */
+  enforceSubscriptionUsageLimits: boolean;
   feedbackDataSharingPreference: FeedbackDataSharingPreference;
   backupRetention: BackupRetentionPolicy;
   /**

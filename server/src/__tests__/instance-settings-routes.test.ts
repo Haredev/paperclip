@@ -24,6 +24,7 @@ const mockHeartbeatService = vi.hoisted(() => ({
   prepareIdleWarmNativeSessionsForSleep: vi.fn(),
   readUpgradeReadiness: vi.fn(),
   resumeQueuedRunsAfterDrain: vi.fn(),
+  promoteDueScheduledRetries: vi.fn(),
 }));
 const mockEnvironmentService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -584,6 +585,80 @@ describe("instance settings routes", () => {
       feedbackDataSharingPreference: "allowed",
     });
     expect(mockLogActivity).toHaveBeenCalledTimes(2);
+  });
+
+  it("switches subscription limit enforcement off, audits it, and releases deferred runs", async () => {
+    mockHeartbeatService.promoteDueScheduledRetries.mockReset();
+    mockHeartbeatService.promoteDueScheduledRetries.mockResolvedValue({ promoted: 0, runIds: [] });
+    mockInstanceSettingsService.updateGeneral.mockResolvedValueOnce({
+      id: "instance-settings-1",
+      general: {
+        censorUsernameInLogs: false,
+        enforceSubscriptionUsageLimits: false,
+        feedbackDataSharingPreference: "prompt",
+      },
+    });
+    const app = await createApp(localAdminActor());
+
+    const res = await request(app)
+      .patch("/api/instance/settings/general")
+      .send({ enforceSubscriptionUsageLimits: false });
+
+    expect(res.status).toBe(200);
+    expect(res.body.enforceSubscriptionUsageLimits).toBe(false);
+    expect(mockInstanceSettingsService.updateGeneral).toHaveBeenCalledWith({ enforceSubscriptionUsageLimits: false });
+    expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+      action: "instance.settings.general_updated",
+      details: expect.objectContaining({
+        changedKeys: ["enforceSubscriptionUsageLimits"],
+        general: expect.objectContaining({ enforceSubscriptionUsageLimits: false }),
+      }),
+    }));
+    await vi.waitFor(() => expect(mockHeartbeatService.promoteDueScheduledRetries).toHaveBeenCalledTimes(1));
+  });
+
+  it("does not sweep deferred runs when enforcement is switched on, and rejects a non-boolean", async () => {
+    mockHeartbeatService.promoteDueScheduledRetries.mockReset();
+    mockInstanceSettingsService.updateGeneral.mockResolvedValueOnce({
+      id: "instance-settings-1",
+      general: {
+        censorUsernameInLogs: false,
+        enforceSubscriptionUsageLimits: true,
+        feedbackDataSharingPreference: "prompt",
+      },
+    });
+    const app = await createApp(localAdminActor());
+
+    const onRes = await request(app)
+      .patch("/api/instance/settings/general")
+      .send({ enforceSubscriptionUsageLimits: true });
+    expect(onRes.status).toBe(200);
+    expect(onRes.body.enforceSubscriptionUsageLimits).toBe(true);
+
+    const badRes = await request(app)
+      .patch("/api/instance/settings/general")
+      .send({ enforceSubscriptionUsageLimits: "no" });
+    expect(badRes.status).toBe(400);
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(mockHeartbeatService.promoteDueScheduledRetries).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-admin board users from switching subscription limit enforcement", async () => {
+    const app = await createApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+    });
+
+    const res = await request(app)
+      .patch("/api/instance/settings/general")
+      .send({ enforceSubscriptionUsageLimits: false });
+
+    expect(res.status).toBe(403);
+    expect(mockInstanceSettingsService.updateGeneral).not.toHaveBeenCalled();
   });
 
   it("allows non-admin board users to read general settings", async () => {

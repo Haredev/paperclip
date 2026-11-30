@@ -25,8 +25,10 @@ import {
   SUBSCRIPTION_WINDOW_WAIT_EXHAUSTED_ERROR_CODE,
   SUBSCRIPTION_WINDOW_WAIT_MAX_MS,
   SUBSCRIPTION_WINDOW_WAIT_RETRY_REASON,
+  createSubscriptionLimitEnforcementReader,
   subscriptionWindowGateService,
 } from "../services/subscription-window-gate.ts";
+import { instanceSettingsService } from "../services/instance-settings.ts";
 import { WORKSPACE_BUSY_RETRY_REASON } from "../modules/run-dispatch/domain/wake-context.ts";
 import { runningProcesses } from "../adapters/index.ts";
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.ts";
@@ -162,12 +164,15 @@ describeEmbeddedPostgres("heartbeat subscription window wait", () => {
   let heartbeat!: ReturnType<typeof heartbeatService>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let currentQuota: ProviderQuotaResult[] = quotaResults({ fiveHourUsedPercent: 0 });
+  /** The instance-wide `enforceSubscriptionUsageLimits` switch as the gate sees it. */
+  let enforcementEnabled = true;
 
   beforeAll(async () => {
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-subscription-window-");
     db = createDb(tempDb.connectionString);
     const gate = subscriptionWindowGateService(db, {
       readQuotaSnapshot: async () => ({ results: currentQuota, fetchedAt: new Date() }),
+      isEnforcementEnabled: async () => enforcementEnabled,
     });
     heartbeat = heartbeatService(db, {
       runtimeEnv: { ...process.env, PAPERCLIP_IN_WORKTREE: "false" },
@@ -182,6 +187,7 @@ describeEmbeddedPostgres("heartbeat subscription window wait", () => {
 
   afterEach(async () => {
     currentQuota = quotaResults({ fiveHourUsedPercent: 0 });
+    enforcementEnabled = true;
     // A run that executed is still finishing its post-run lifecycle work when
     // the test body ends, and that work can enqueue and dispatch a follow-up
     // run for the same agent. Await the service's in-flight executions (not
@@ -549,5 +555,137 @@ describeEmbeddedPostgres("heartbeat subscription window wait", () => {
 
     expect(await waitForCondition(async () => (await readRun(runId))?.status === "succeeded")).toBe(true);
     expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+  });
+
+  describe("with the instance-wide enforcement switch off", () => {
+    it("runs an assignment run past a saturated window instead of deferring it", async () => {
+      const { companyId, agentId, issueId } = await seedCompanyAgentAndIssue();
+      await seedSessionPolicy(companyId, 80);
+      currentQuota = quotaResults({ fiveHourUsedPercent: 100 });
+      enforcementEnabled = false;
+      const { runId } = await seedQueuedRun({ companyId, agentId, issueId, invocationSource: "assignment" });
+
+      await heartbeat.resumeQueuedRuns();
+
+      expect(await waitForCondition(async () => (await readRun(runId))?.status === "succeeded")).toBe(true);
+      const run = await readRun(runId);
+      expect(run?.scheduledRetryReason).not.toBe(SUBSCRIPTION_WINDOW_WAIT_RETRY_REASON);
+      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not skip a timer heartbeat for a saturated window", async () => {
+      const { companyId, agentId, issueId } = await seedCompanyAgentAndIssue();
+      await seedSessionPolicy(companyId, 80);
+      currentQuota = quotaResults({ fiveHourUsedPercent: 100 });
+      enforcementEnabled = false;
+      const { runId } = await seedQueuedRun({ companyId, agentId, issueId, invocationSource: "timer" });
+
+      await heartbeat.resumeQueuedRuns();
+
+      expect(await waitForCondition(async () => (await readRun(runId))?.status === "succeeded")).toBe(true);
+      const run = await readRun(runId);
+      expect(run?.errorCode).not.toBe(SUBSCRIPTION_WINDOW_SKIPPED_ERROR_CODE);
+      expect(run?.error ?? "").not.toContain("Skipped timer heartbeat");
+      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not hold a run when usage cannot be read", async () => {
+      const { companyId, agentId, issueId } = await seedCompanyAgentAndIssue();
+      await seedSessionPolicy(companyId, 80);
+      currentQuota = [{ provider: "openai", ok: false, error: "usage endpoint down", windows: [] }];
+      enforcementEnabled = false;
+      const { runId } = await seedQueuedRun({ companyId, agentId, issueId, invocationSource: "assignment" });
+
+      await heartbeat.resumeQueuedRuns();
+
+      expect(await waitForCondition(async () => (await readRun(runId))?.status === "succeeded")).toBe(true);
+      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    });
+
+    it("releases an already-deferred run on the next retry sweep, long before its window reset", async () => {
+      const { companyId, agentId, issueId } = await seedCompanyAgentAndIssue();
+      await seedSessionPolicy(companyId, 80);
+      currentQuota = quotaResults({ fiveHourUsedPercent: 85 });
+      const { runId } = await seedQueuedRun({ companyId, agentId, issueId, invocationSource: "assignment" });
+
+      await heartbeat.resumeQueuedRuns();
+      expect(await waitForCondition(async () => (await readRun(runId))?.status === "scheduled_retry")).toBe(true);
+      const deferred = await readRun(runId);
+      expect(deferred?.scheduledRetryAt?.getTime()).toBeGreaterThan(Date.now() + 60_000);
+
+      // Enforcement still on: the sweep leaves the waiting run alone.
+      expect((await heartbeat.promoteDueScheduledRetries()).runIds).not.toContain(runId);
+      expect((await readRun(runId))?.status).toBe("scheduled_retry");
+
+      // Switched off while the window is still saturated: the run goes now.
+      enforcementEnabled = false;
+      const promotion = await heartbeat.promoteDueScheduledRetries();
+      expect(promotion.runIds).toContain(runId);
+      await heartbeat.resumeQueuedRuns();
+
+      expect(await waitForCondition(async () => (await readRun(runId))?.status === "succeeded")).toBe(true);
+      expect(mockAdapterExecute).toHaveBeenCalledTimes(1);
+    });
+
+    it("leaves runs waiting for unrelated reasons untouched", async () => {
+      const { companyId, agentId, issueId } = await seedCompanyAgentAndIssue();
+      const { runId } = await seedQueuedRun({ companyId, agentId, issueId, invocationSource: "assignment" });
+      const later = new Date(Date.now() + 60 * 60 * 1000);
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "scheduled_retry", scheduledRetryAt: later, scheduledRetryReason: "transient_failure" })
+        .where(eq(heartbeatRuns.id, runId));
+      enforcementEnabled = false;
+
+      const promotion = await heartbeat.promoteDueScheduledRetries();
+
+      expect(promotion.runIds).not.toContain(runId);
+      const run = await readRun(runId);
+      expect(run?.status).toBe("scheduled_retry");
+      expect(run?.scheduledRetryAt?.toISOString()).toBe(later.toISOString());
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    });
+  });
+
+  describe("enforceSubscriptionUsageLimits instance setting", () => {
+    it("defaults to enforcing and follows the persisted general setting", async () => {
+      const settings = instanceSettingsService(db);
+      const isEnforcementEnabled = createSubscriptionLimitEnforcementReader(db);
+
+      expect((await settings.getGeneral()).enforceSubscriptionUsageLimits).toBe(true);
+      expect(await isEnforcementEnabled()).toBe(true);
+
+      await settings.updateGeneral({ enforceSubscriptionUsageLimits: false });
+      expect((await settings.getGeneral()).enforceSubscriptionUsageLimits).toBe(false);
+      expect(await isEnforcementEnabled()).toBe(false);
+
+      // An unrelated write keeps the stored choice.
+      await settings.updateGeneral({ censorUsernameInLogs: true });
+      expect(await isEnforcementEnabled()).toBe(false);
+
+      await settings.updateGeneral({ enforceSubscriptionUsageLimits: true, censorUsernameInLogs: false });
+      expect(await isEnforcementEnabled()).toBe(true);
+    });
+
+    it("evaluates the real setting: no wait when off, a wait when on", async () => {
+      const { companyId, agentId } = await seedCompanyAgentAndIssue();
+      await seedSessionPolicy(companyId, 80);
+      const settings = instanceSettingsService(db);
+      const gate = subscriptionWindowGateService(db, {
+        readQuotaSnapshot: async () => ({ results: quotaResults({ fiveHourUsedPercent: 100 }), fetchedAt: new Date() }),
+      });
+      const input = { companyId, agentId, adapterType: "codex_local" };
+
+      expect(await gate.evaluate(input)).toMatchObject({ usedPercent: 100, limitPercent: 80 });
+      expect(await gate.releaseDeferredRunsIfUnenforced()).toEqual([]);
+
+      await settings.updateGeneral({ enforceSubscriptionUsageLimits: false });
+      try {
+        expect(await gate.evaluate(input)).toBeNull();
+      } finally {
+        await settings.updateGeneral({ enforceSubscriptionUsageLimits: true });
+      }
+      expect(await gate.evaluate(input)).not.toBeNull();
+    });
   });
 });

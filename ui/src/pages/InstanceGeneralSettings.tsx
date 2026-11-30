@@ -90,16 +90,20 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
   }
 
   const censorUsernameInLogs = generalQuery.data?.censorUsernameInLogs === true;
+  // Default on: only an explicit false from the server turns enforcement off.
+  const enforceSubscriptionUsageLimits = generalQuery.data?.enforceSubscriptionUsageLimits !== false;
   const feedbackDataSharingPreference = generalQuery.data?.feedbackDataSharingPreference ?? "prompt";
   const backupRetention: BackupRetentionPolicy = generalQuery.data?.backupRetention ?? DEFAULT_BACKUP_RETENTION;
   const hiddenSettings = new Set(healthQuery.data?.hiddenSettings ?? []);
   const showDeploymentStatus = !hiddenSettings.has("instance.general.deploymentStatus");
   const showCensorUsernameInLogs = !hiddenSettings.has("instance.general.censorUsernameInLogs");
+  const showSubscriptionUsageLimits = !hiddenSettings.has("instance.general.enforceSubscriptionUsageLimits");
   const showBackupRetention = !hiddenSettings.has("instance.general.backupRetention");
   const showFeedbackDataSharing = !hiddenSettings.has("instance.general.feedbackDataSharingPreference");
   const showSignOut = !hiddenSettings.has("instance.general.signOut");
   const visibleTopics = [
     ...(showCensorUsernameInLogs ? ["log display"] : []),
+    ...(showSubscriptionUsageLimits ? ["subscription usage limits"] : []),
     ...(showBackupRetention ? ["backup retention"] : []),
     ...(showFeedbackDataSharing ? ["data sharing"] : []),
   ];
@@ -186,6 +190,28 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
             onCheckedChange={() => updateGeneralMutation.mutate({ censorUsernameInLogs: !censorUsernameInLogs })}
             disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
             aria-label="Toggle username log censoring"
+          />
+        </div>
+      </section>
+      )}
+
+      {showSubscriptionUsageLimits && (
+      <section>
+        <div className="flex items-start justify-between gap-4">
+          <div className="space-y-1.5">
+            <h2 className="text-sm font-semibold">Enforce subscription usage limits</h2>
+            <p className="max-w-2xl text-sm text-muted-foreground">
+              Pause new agent runs and skip timer heartbeats when a provider subscription window reaches its budget
+              limit. Turning this off lets agents keep running past the usage threshold and may exhaust the
+              subscription. This is on by default.
+            </p>
+          </div>
+          <ToggleSwitch
+            checked={enforceSubscriptionUsageLimits}
+            onCheckedChange={() =>
+              updateGeneralMutation.mutate({ enforceSubscriptionUsageLimits: !enforceSubscriptionUsageLimits })}
+            disabled={updateGeneralMutation.isPending || signOutMutation.isPending}
+            aria-label="Toggle subscription usage limit enforcement"
           />
         </div>
       </section>

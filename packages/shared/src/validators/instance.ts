@@ -24,6 +24,9 @@ export const backupRetentionPolicySchema = z.object({
 
 export const instanceGeneralSettingsSchema = z.object({
   censorUsernameInLogs: z.boolean().default(false),
+  // Subscription window gate switch. Default on, so an upgraded instance
+  // keeps enforcing its `subscription_percent` budget policies.
+  enforceSubscriptionUsageLimits: z.boolean().default(true),
   feedbackDataSharingPreference: feedbackDataSharingPreferenceSchema.default(
     DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
   ),

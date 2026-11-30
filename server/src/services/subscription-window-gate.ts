@@ -1,6 +1,6 @@
 import { and, eq, gt, inArray, or } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { budgetPolicies } from "@paperclipai/db";
+import { budgetPolicies, heartbeatRuns } from "@paperclipai/db";
 import {
   SUBSCRIPTION_BUDGET_WINDOW_QUOTA_KEYS,
   isSubscriptionBudgetWindowKind,
@@ -14,6 +14,8 @@ import {
   readQuotaSnapshot as readSharedQuotaSnapshot,
   type QuotaSnapshotReader,
 } from "./quota-windows.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { logger } from "../middleware/logger.js";
 
 /**
  * Subscription window gate.
@@ -390,11 +392,33 @@ export type SubscriptionWindowGateInput = {
   now?: Date;
 };
 
+/**
+ * Reads the instance-wide `enforceSubscriptionUsageLimits` switch. Anything
+ * other than an explicit `false` enforces, and so does a failed read: the
+ * operator's limit must not lapse because the settings row could not be read.
+ */
+export function createSubscriptionLimitEnforcementReader(db: Db): () => Promise<boolean> {
+  const settings = instanceSettingsService(db);
+  return async () => {
+    try {
+      return (await settings.getGeneral()).enforceSubscriptionUsageLimits !== false;
+    } catch (err) {
+      logger.warn({ err }, "subscription window gate: could not read instance settings; enforcing limits");
+      return true;
+    }
+  };
+}
+
 export function subscriptionWindowGateService(
   db: Db,
-  deps: { readQuotaSnapshot?: QuotaSnapshotReader } = {},
+  deps: {
+    readQuotaSnapshot?: QuotaSnapshotReader;
+    /** Instance-wide enforcement switch; defaults to the general instance setting. */
+    isEnforcementEnabled?: () => Promise<boolean>;
+  } = {},
 ) {
   const readQuotaSnapshot = deps.readQuotaSnapshot ?? readSharedQuotaSnapshot;
+  const isEnforcementEnabled = deps.isEnforcementEnabled ?? createSubscriptionLimitEnforcementReader(db);
 
   async function listPolicies(input: {
     companyId: string;
@@ -454,11 +478,41 @@ export function subscriptionWindowGateService(
     evaluate: async (input: SubscriptionWindowGateInput): Promise<SubscriptionWindowWait | null> => {
       const policies = await listPolicies(input);
       if (policies.length === 0) return null;
+      // Instance-wide switch: with enforcement off the gate never holds a run.
+      if (!(await isEnforcementEnabled())) return null;
       const now = input.now ?? new Date();
       const provider = providerSlugForAdapterType(input.adapterType);
       const snapshot = await readQuotaSnapshot({ now });
       const result = snapshot.results.find((row) => row.provider === provider) ?? null;
       return decideSubscriptionWindowWait({ policies, result, provider, now });
+    },
+
+    /**
+     * With enforcement switched off, runs this gate already deferred would
+     * otherwise sit until their window reset. Make them due now so the
+     * scheduled-retry sweep promotes them; they then pass `evaluate`. A no-op
+     * while enforcement is on. Returns the ids of the released runs.
+     */
+    releaseDeferredRunsIfUnenforced: async (now: Date = new Date()): Promise<string[]> => {
+      if (await isEnforcementEnabled()) return [];
+      const released = await db
+        .update(heartbeatRuns)
+        .set({ scheduledRetryAt: now, updatedAt: now })
+        .where(
+          and(
+            eq(heartbeatRuns.status, "scheduled_retry"),
+            eq(heartbeatRuns.scheduledRetryReason, SUBSCRIPTION_WINDOW_WAIT_RETRY_REASON),
+            gt(heartbeatRuns.scheduledRetryAt, now),
+          ),
+        )
+        .returning({ id: heartbeatRuns.id });
+      if (released.length > 0) {
+        logger.info(
+          { runIds: released.map((row) => row.id) },
+          "subscription window gate: enforcement is off; released deferred runs",
+        );
+      }
+      return released.map((row) => row.id);
     },
   };
 }
