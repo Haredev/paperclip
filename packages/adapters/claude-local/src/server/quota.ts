@@ -429,8 +429,16 @@ function percentFromLine(line: string): number | null {
   return Math.round(clamped);
 }
 
+/**
+ * Claude Code 2.1.358 appends a usage multiplier to promotional windows
+ * ("Current session · 2x"). Drop it so the label still matches.
+ */
+function stripQuotaLabelSuffix(line: string): string {
+  return line.replace(/\s*·\s*\d+(?:\.\d+)?\s*x\s*$/i, "");
+}
+
 function isQuotaLabel(line: string): boolean {
-  const normalized = normalizeForLabelSearch(line);
+  const normalized = normalizeForLabelSearch(stripQuotaLabelSuffix(line));
   return normalized === "currentsession"
     || normalized === "currentweekallmodels"
     || normalized === "currentweeksonnetonly"
@@ -441,7 +449,7 @@ function isQuotaLabel(line: string): boolean {
 }
 
 function canonicalQuotaLabel(line: string): string {
-  switch (normalizeForLabelSearch(line)) {
+  switch (normalizeForLabelSearch(stripQuotaLabelSuffix(line))) {
     case "currentsession":
       return "Current session";
     case "currentweekallmodels":

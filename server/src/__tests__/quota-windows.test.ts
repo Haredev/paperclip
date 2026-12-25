@@ -312,6 +312,24 @@ describe("readClaudeToken", () => {
 });
 
 describe("parseClaudeCliUsageText", () => {
+  it("parses labels that carry a usage multiplier (Claude Code 2.1.358)", () => {
+    const raw = `
+      Current session · 2x
+      ▌▌┃1% used
+      Resets 9:10pm (Europe/Paris) · 3h 47m of 5h
+
+      Current week (all models) · 2x
+      ███████▌   ┃14% used
+      Resets Dec 28 at 9pm (Europe/Paris) · day 4 of 7
+      Up to 2x usage until Jan 3, 4pm PT · Terms apply: clau.de/2x-terms
+    `;
+
+    expect(parseClaudeCliUsageText(raw).map((w) => [w.key, w.label, w.usedPercent])).toEqual([
+      ["five_hour", "Current session", 1],
+      ["seven_day", "Current week (all models)", 14],
+    ]);
+  });
+
   it("parses the Claude usage panel layout into quota windows", () => {
     const raw = `
       Settings:  Status   Config   Usage
