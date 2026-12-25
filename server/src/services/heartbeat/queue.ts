@@ -963,13 +963,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
    * the due-retry loop promotes back into the queue; no incident, no pause,
    * and no board escalation is created on this path.
    */
+  // Compare-and-set from "queued" (see cancelRunIfStillQueued): a deferral never
+  // overwrites a newer outcome written by an overlapping dispatcher.
+  async function setRunStatusFromLiveRun(runId: string, status: "scheduled_retry",
+    patch: Partial<typeof heartbeatRuns.$inferInsert>) {
+    const write = await setRunStatusFromLive(runId, status, ["queued"], patch);
+    return write.updated ? write.run : null;
+  }
+
   async function holdQueuedRunForSubscriptionWindow(run: HeartbeatRun, wait: SubscriptionWindowWait) {
     const now = new Date();
     const summary = summarizeSubscriptionWindowWait(wait);
 
     if (run.invocationSource === "timer") {
       const reason = `Skipped timer heartbeat: ${wait.reason}`;
-      const cancelled = await setRunStatus(run.id, "cancelled", {
+      const cancelled = await cancelRunIfStillQueued(run.id, {
         finishedAt: now,
         error: reason,
         errorCode: SUBSCRIPTION_WINDOW_SKIPPED_ERROR_CODE,
@@ -1017,7 +1025,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const reason =
         `Cancelled after waiting for the provider subscription window since ${waitStartedAt.toISOString()} ` +
         `(${attempt - 1} consecutive deferrals): ${wait.reason}`;
-      const cancelled = await setRunStatus(run.id, "cancelled", {
+      const cancelled = await cancelRunIfStillQueued(run.id, {
         finishedAt: now,
         error: reason,
         errorCode: SUBSCRIPTION_WINDOW_WAIT_EXHAUSTED_ERROR_CODE,
@@ -1044,7 +1052,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return null;
     }
 
-    const deferred = await setRunStatus(run.id, "scheduled_retry", {
+    const deferred = await setRunStatusFromLiveRun(run.id, "scheduled_retry", {
       scheduledRetryAt: bound.resumeAt,
       scheduledRetryAttempt: attempt,
       scheduledRetryReason: SUBSCRIPTION_WINDOW_WAIT_RETRY_REASON,

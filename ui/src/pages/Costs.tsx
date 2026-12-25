@@ -369,7 +369,9 @@ export function Costs({
 
   const policyMutation = useMutation({
     mutationFn: ({ summary, changes }: {
-      summary: BudgetPolicySummary;
+      // Only the policy identity is read, so callers seeding a policy that
+      // does not exist yet (subscription windows) can pass just these fields.
+      summary: Pick<BudgetPolicySummary, "scopeType" | "scopeId" | "metric" | "windowKind">;
       changes: Partial<Pick<BudgetPolicySummary, "amount" | "windowKind" | "reservationCents" | "unpricedUsagePolicy">>;
     }) => budgetsApi.upsertPolicy(companyId, {
       scopeType: summary.scopeType,

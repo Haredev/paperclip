@@ -2,8 +2,8 @@ import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { centsToUsd, usdToCents } from "@paperclipai/shared";
 import { useEffect, useId, useState } from "react";
 import type { BudgetPolicySummary, BudgetWindowKind } from "@paperclipai/shared";
-import { AlertTriangle, Clock, PauseCircle, ShieldAlert, Wallet } from "lucide-react";
-import { cn, formatCents } from "../lib/utils";
+import { AlertTriangle, Clock, HelpCircle, PauseCircle, ShieldAlert, Wallet } from "lucide-react";
+import { cn, formatCents, relativeTime } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -28,12 +28,34 @@ function parseRunCapInput(value: string) {
   return parsed;
 }
 
+function parsePercentInput(value: string) {
+  const normalized = value.trim();
+  if (normalized.length === 0) return 0;
+  const parsed = Number(normalized);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 100) return null;
+  return parsed;
+}
+
+export function isSubscriptionBudget(summary: Pick<BudgetPolicySummary, "metric">) {
+  return summary.metric === "subscription_percent";
+}
+
+function formatPercent(value: number) {
+  return `${value}%`;
+}
+
+function clampPercent(value: number) {
+  return Math.max(0, Math.min(100, value));
+}
+
 const WINDOW_LABELS: Record<BudgetWindowKind, string> = {
   calendar_month_utc: "Monthly UTC",
   lifetime: "Lifetime",
   rolling_24h: "Rolling 24 hours",
   rolling_72h: "Rolling 72 hours",
   rolling_7d: "Rolling 7 days",
+  provider_session: "Provider session window",
+  provider_week: "Provider weekly window",
 };
 
 const WINDOW_SHORT_LABELS: Record<BudgetWindowKind, string> = {
@@ -42,6 +64,8 @@ const WINDOW_SHORT_LABELS: Record<BudgetWindowKind, string> = {
   rolling_7d: "7d",
   calendar_month_utc: "Month",
   lifetime: "Lifetime",
+  provider_session: "5h",
+  provider_week: "Week",
 };
 
 const RUN_CAP_WINDOW_OPTIONS: BudgetWindowKind[] = [
@@ -52,16 +76,130 @@ const RUN_CAP_WINDOW_OPTIONS: BudgetWindowKind[] = [
   "lifetime",
 ];
 
-function windowLabel(windowKind: BudgetPolicySummary["windowKind"], metric: BudgetPolicySummary["metric"]) {
+export function windowLabel(windowKind: BudgetPolicySummary["windowKind"], metric?: BudgetPolicySummary["metric"]) {
   const prefix = WINDOW_LABELS[windowKind] ?? "Monthly UTC";
+  if (metric === "subscription_percent") return prefix;
   return metric === "attempted_runs" ? `${prefix} attempted-run cap` : `${prefix} budget`;
+}
+
+/**
+ * Usage bar. In window mode the track is the whole provider window (0-100%),
+ * the fill is the observed usage, a marker sits at the configured limit, and
+ * any usage past the limit is hatched so "remaining" reads as the gap between
+ * the fill and the marker. Money budgets and run caps have no natural ceiling,
+ * so their bar stays a plain utilization-of-budget fill.
+ */
+function BudgetUsageBar({
+  usedPercent,
+  limitPercent,
+  status,
+  unavailable,
+  neutral,
+  held,
+  className,
+}: {
+  /** Fill, as a percent of the track. */
+  usedPercent: number;
+  /** Limit marker position, or null for a plain utilization bar. */
+  limitPercent: number | null;
+  status: BudgetPolicySummary["status"];
+  unavailable: boolean;
+  /** No limit is configured, so the fill carries no status meaning. */
+  neutral: boolean;
+  /** Usage is unknown under a limit, so the gate is holding new runs. */
+  held: boolean;
+  className?: string;
+}) {
+  const used = unavailable ? 0 : clampPercent(usedPercent);
+  const limit = limitPercent == null ? null : clampPercent(limitPercent);
+  const withinLimit = limit == null ? used : Math.min(used, limit);
+  const overLimit = limit == null ? 0 : Math.max(0, used - limit);
+  const fillClassName = neutral
+    ? "bg-muted-foreground/50"
+    : status === "hard_stop"
+      ? "bg-(--status-task-blocked)"
+      : status === "warning"
+        ? "bg-(--status-task-todo)"
+        : "bg-(--status-task-done)";
+  const label = unavailable
+    ? limit != null && limit > 0
+      ? `Window usage unknown, limit ${Math.round(limit)}%; new runs are held`
+      : "Budget utilization unknown"
+    : limit == null
+      ? `Budget utilization: ${Math.round(used)}% used`
+      : `Window usage: ${Math.round(used)}% used, limit ${Math.round(limit)}%`;
+  return (
+    <div className={cn("relative h-2 overflow-hidden rounded-full", className)}>
+      <div
+        role="progressbar"
+        aria-valuenow={Math.round(used)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-label={label}
+        className={cn("h-full rounded-full transition-(--tp-width-background-color) duration-200", fillClassName)}
+        style={{ width: `${withinLimit}%` }}
+      />
+      {held ? (
+        <div
+          data-testid="budget-usage-held"
+          aria-hidden
+          className="absolute inset-0 bg-(--status-task-blocked)/25"
+          style={{ backgroundImage: "var(--hatch-blocked)" }}
+        />
+      ) : null}
+      {overLimit > 0 ? (
+        <div
+          data-testid="budget-over-limit"
+          aria-hidden
+          className="absolute inset-y-0 bg-(--status-task-blocked)/40"
+          style={{
+            left: `${limit}%`,
+            width: `${overLimit}%`,
+            backgroundImage: "var(--hatch-blocked)",
+          }}
+        />
+      ) : null}
+      {limit != null && limit > 0 ? (
+        <div
+          data-testid="budget-limit-marker"
+          aria-hidden
+          title={`Limit ${Math.round(limit)}%`}
+          className="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-foreground/70"
+          style={{ left: `${limit}%` }}
+        />
+      ) : null}
+    </div>
+  );
 }
 
 function formatRunCount(value: number) {
   return `${Math.round(value)} ${Math.round(value) === 1 ? "run" : "runs"}`;
 }
 
-function policyIndicator({ status, paused, metric }: BudgetPolicySummary) {
+function policyIndicator(
+  { status, paused, metric }: BudgetPolicySummary,
+  { usageUnavailable = false, usageHeld = false }: { usageUnavailable?: boolean; usageHeld?: boolean } = {},
+) {
+  // Subscription windows: the gate holds runs when usage cannot be trusted,
+  // and an unreported window must never read as healthy.
+  if (!paused && usageHeld) {
+    return uiRefresh
+      ? { label: "Runs held", icon: PauseCircle, text: "text-destructive", surface: "border-destructive/30 bg-danger-surface" }
+      : {
+          label: "Runs held",
+          icon: PauseCircle,
+          text: "text-red-700 dark:text-red-300",
+          surface: "text-red-700 dark:text-red-300 border-red-500/30 bg-red-500/10",
+        };
+  }
+  if (!paused && usageUnavailable) {
+    return {
+      label: "Unknown",
+      icon: HelpCircle,
+      text: "text-muted-foreground",
+      surface: uiRefresh ? "border-border bg-muted" : "text-muted-foreground border-border/70 bg-muted/40",
+    };
+  }
   if (!uiRefresh) {
     const hard = status === "hard_stop";
     const warning = status === "warning";
@@ -103,13 +241,15 @@ export function BudgetPolicyCard({
   variant?: "card" | "plain";
 }) {
   const isRunCap = summary.metric === "attempted_runs";
+  const percentMode = isSubscriptionBudget(summary);
+  const integerInput = isRunCap || percentMode;
   const [draftBudget, setDraftBudget] = useState(
-    isRunCap ? String(summary.amount) : centsInputValue(summary.amount),
+    integerInput ? String(summary.amount) : centsInputValue(summary.amount),
   );
 
   useEffect(() => {
-    setDraftBudget(isRunCap ? String(summary.amount) : centsInputValue(summary.amount));
-  }, [summary.amount, isRunCap]);
+    setDraftBudget(integerInput ? String(summary.amount) : centsInputValue(summary.amount));
+  }, [summary.amount, integerInput]);
 
   const [reservation, setReservation] = useState(centsToUsd(summary.reservationCents ?? 0));
   const reservationErrorId = useId();
@@ -127,7 +267,7 @@ export function BudgetPolicyCard({
       onClick={() => { if (reservationCents !== null) onReservationChange(reservationCents); }}>Update reservation</Button>
   </div> : null;
 
-  const advancedSettings = !isRunCap && (onReservationChange || onUnpricedUsagePolicyChange) ? (
+  const advancedSettings = !isRunCap && !percentMode && (onReservationChange || onUnpricedUsagePolicyChange) ? (
     <details className="space-y-3">
       <summary className="cursor-pointer text-sm font-medium">Advanced settings</summary>
       <div className="space-y-4">
@@ -143,23 +283,58 @@ export function BudgetPolicyCard({
     </details>
   ) : null;
 
-  const parsedDraft = isRunCap ? parseRunCapInput(draftBudget) : parseDollarInput(draftBudget);
+  const parsedDraft = isRunCap
+    ? parseRunCapInput(draftBudget)
+    : percentMode
+      ? parsePercentInput(draftBudget)
+      : parseDollarInput(draftBudget);
   const canSave = typeof parsedDraft === "number" && parsedDraft !== summary.amount && Boolean(onSave);
   const progress = summary.amount > 0 ? Math.min(100, summary.utilizationPercent) : 0;
-  const { label, icon: StatusIcon, text, surface } = policyIndicator(summary);
+  // The provider did not report this window: say so, never show a healthy 0%.
+  const usageUnavailable = percentMode && summary.usageUnavailable === true;
+  // The latest provider read failed and the usage comes from the last good
+  // read: still a measurement, so keep the value and say how old it is.
+  const usageStale = percentMode && !usageUnavailable && summary.usageStale === true;
+  // Whether the gate is holding new runs on this observation. The server
+  // computes it with the gate's own rule; a summary without the flag falls
+  // back to the conservative reading. Without a limit nothing is ever held.
+  const usageHeld =
+    percentMode && summary.amount > 0 && (summary.usageHeld ?? (usageUnavailable || usageStale));
+  const overLimitBy = percentMode && summary.amount > 0 ? summary.observedAmount - summary.amount : 0;
+  const { label, icon: StatusIcon, text, surface } = policyIndicator(summary, { usageUnavailable, usageHeld });
   const isPlain = variant === "plain";
-  const formatAmount = (value: number) => (isRunCap ? formatRunCount(value) : formatCents(value));
+  const formatAmount = (value: number) =>
+    isRunCap ? formatRunCount(value) : percentMode ? formatPercent(value) : formatCents(value);
+  const observedLabel = isRunCap ? `Attempted starts (${WINDOW_SHORT_LABELS[summary.windowKind]})` : "Observed";
+  const observedValue = usageUnavailable ? "Unavailable" : formatAmount(summary.observedAmount);
+  const observedBase = summary.amount > 0 ? `${summary.utilizationPercent}% of limit` : "No cap configured";
+  const observedCaption = usageUnavailable
+    ? usageHeld
+      ? "Provider did not report this window · new runs wait until it does"
+      : "Provider did not report this window"
+    : usageStale
+      ? `${observedBase} · as of ${summary.usageObservedAt ? relativeTime(summary.usageObservedAt) : "an earlier read"}, latest read failed` +
+        (usageHeld ? "; new runs wait for a fresh read" : "; new runs still clear on this read")
+      : observedBase;
+  const limitCaption = percentMode
+    ? "New runs wait for the window reset above the limit"
+    : `Soft alert at ${summary.warnPercent}%${isRunCap ? " · Pre-lease enforced" : ""}${summary.paused && summary.pauseReason ? ` · ${summary.pauseReason} pause` : ""}`;
+  const remainingValue = usageUnavailable
+    ? "Unknown"
+    : summary.amount > 0
+      ? overLimitBy > 0
+        ? `Over limit by ${formatAmount(overLimitBy)}`
+        : formatAmount(summary.remainingAmount)
+      : "Unlimited";
 
   const observedBudgetGrid = isPlain ? (
     <div className="grid gap-6 sm:grid-cols-2">
       <div>
         <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
-          {isRunCap ? `Attempted starts (${WINDOW_SHORT_LABELS[summary.windowKind]})` : "Observed"}
+          {observedLabel}
         </div>
-        <div className="mt-2 text-xl font-semibold tabular-nums">{formatAmount(summary.observedAmount)}</div>
-        <div className="mt-1 text-xs text-muted-foreground">
-          {summary.amount > 0 ? `${summary.utilizationPercent}% of limit` : "No cap configured"}
-        </div>
+        <div className="mt-2 text-xl font-semibold tabular-nums">{observedValue}</div>
+        <div className="mt-1 text-xs text-muted-foreground">{observedCaption}</div>
       </div>
       <div>
         <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
@@ -168,21 +343,17 @@ export function BudgetPolicyCard({
         <div className="mt-2 text-xl font-semibold tabular-nums">
           {summary.amount > 0 ? formatAmount(summary.amount) : "Disabled"}
         </div>
-        <div className="mt-1 text-xs text-muted-foreground">
-          Soft alert at {summary.warnPercent}%{isRunCap ? " · Pre-lease enforced" : ""}{summary.paused && summary.pauseReason ? ` · ${summary.pauseReason} pause` : ""}
-        </div>
+        <div className="mt-1 text-xs text-muted-foreground">{limitCaption}</div>
       </div>
     </div>
   ) : (
     <div className="grid gap-3 sm:grid-cols-2">
       <div className={`rounded-xl border border-border/70 ${uiStyle("bg-black/[0.18]", "bg-muted")} px-4 py-3`}>
         <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
-          {isRunCap ? `Attempted starts (${WINDOW_SHORT_LABELS[summary.windowKind]})` : "Observed"}
+          {observedLabel}
         </div>
-        <div className="mt-2 text-xl font-semibold tabular-nums">{formatAmount(summary.observedAmount)}</div>
-        <div className="mt-1 text-xs text-muted-foreground">
-          {summary.amount > 0 ? `${summary.utilizationPercent}% of limit` : "No cap configured"}
-        </div>
+        <div className="mt-2 text-xl font-semibold tabular-nums">{observedValue}</div>
+        <div className="mt-1 text-xs text-muted-foreground">{observedCaption}</div>
       </div>
       <div className={`rounded-xl border border-border/70 ${uiStyle("bg-black/[0.18]", "bg-muted")} px-4 py-3`}>
         <div className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
@@ -191,41 +362,30 @@ export function BudgetPolicyCard({
         <div className="mt-2 text-xl font-semibold tabular-nums">
           {summary.amount > 0 ? formatAmount(summary.amount) : "Disabled"}
         </div>
-        <div className="mt-1 text-xs text-muted-foreground">
-          Soft alert at {summary.warnPercent}%{isRunCap ? " · Pre-lease enforced" : ""}{summary.paused && summary.pauseReason ? ` · ${summary.pauseReason} pause` : ""}
-        </div>
+        <div className="mt-1 text-xs text-muted-foreground">{limitCaption}</div>
       </div>
     </div>
   );
 
   const progressSection = (
     <div className="space-y-2">
-      {!isRunCap && summary.pendingRunCount > 0 && <p className="text-sm text-destructive">{summary.pendingRunCount} completed runs await accounting.</p>}
-      {!isRunCap && summary.unpricedEventCount > 0 && (
+      {!isRunCap && !percentMode && summary.pendingRunCount > 0 && <p className="text-sm text-destructive">{summary.pendingRunCount} completed runs await accounting.</p>}
+      {!isRunCap && !percentMode && summary.unpricedEventCount > 0 && (
         <p className="text-sm text-destructive">{summary.unpricedEventCount} usage events are unpriced. Known spend excludes their unknown cost.</p>
       )}
       <div className="flex items-center justify-between text-xs text-muted-foreground">
         <span>Remaining</span>
-        <span>{summary.amount > 0 ? formatAmount(summary.remainingAmount) : "Unlimited"}</span>
+        <span>{remainingValue}</span>
       </div>
-      <div className={cn("h-2 overflow-hidden rounded-full", isPlain ? "bg-border/70" : "bg-muted/70")}>
-        <div
-          role="progressbar"
-          aria-valuenow={Math.round(progress)}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label={`Budget utilization: ${Math.round(progress)}% used`}
-          className={cn(
-            "h-full rounded-full transition-(--tp-width-background-color) duration-200",
-            summary.status === "hard_stop"
-              ? "bg-(--status-task-blocked)"
-              : summary.status === "warning"
-                ? "bg-(--status-task-todo)"
-                : "bg-(--status-task-done)",
-          )}
-          style={{ width: `${progress}%` }}
-        />
-      </div>
+      <BudgetUsageBar
+        usedPercent={percentMode ? summary.observedAmount : progress}
+        limitPercent={percentMode && summary.amount > 0 ? summary.amount : null}
+        status={summary.status}
+        unavailable={usageUnavailable}
+        neutral={percentMode && summary.amount <= 0}
+        held={usageHeld}
+        className={isPlain ? "bg-border/70" : "bg-muted/70"}
+      />
       {isRunCap && summary.attemptBreakdown && (
         <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-xs text-muted-foreground tabular-nums">
           <span>Manual: <strong className="text-foreground">{summary.attemptBreakdown.manual}</strong></span>
@@ -280,14 +440,15 @@ export function BudgetPolicyCard({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
         <div className="min-w-0 flex-1">
           <label className="text-(length:--text-micro) uppercase tracking-(--tracking-caps) text-muted-foreground">
-            {isRunCap ? "Max attempted runs" : "Budget (USD)"}
+            {isRunCap ? "Max attempted runs" : percentMode ? "Limit (% of window)" : "Budget (USD)"}
           </label>
           <Input
             value={draftBudget}
             onChange={(event) => setDraftBudget(event.target.value)}
             className="mt-2"
-            inputMode={isRunCap ? "numeric" : "decimal"}
-            placeholder={isRunCap ? "0" : "0.00"}
+            inputMode={integerInput ? "numeric" : "decimal"}
+            placeholder={integerInput ? "0" : "0.00"}
+            aria-label={percentMode ? "Usage limit (% of window)" : undefined}
           />
         </div>
         <Button
@@ -302,6 +463,10 @@ export function BudgetPolicyCard({
               ? summary.amount > 0
                 ? "Update cap"
                 : "Set cap"
+              : percentMode
+                ? summary.amount > 0
+                  ? "Update limit"
+                  : "Set limit"
               : summary.amount > 0
                 ? "Update budget"
                 : "Set budget"}
@@ -339,7 +504,11 @@ export function BudgetPolicyCard({
         {advancedSettings}
         {parsedDraft === null ? (
           <p className="text-xs text-destructive">
-            {isRunCap ? "Enter a valid non-negative integer run cap." : "Enter a valid non-negative dollar amount."}
+            {isRunCap
+              ? "Enter a valid non-negative integer run cap."
+              : percentMode
+                ? "Enter a whole number between 0 and 100."
+                : "Enter a valid non-negative dollar amount."}
           </p>
         ) : null}
       </div>
@@ -371,7 +540,11 @@ export function BudgetPolicyCard({
         {advancedSettings}
         {parsedDraft === null ? (
           <p className="text-xs text-destructive">
-            {isRunCap ? "Enter a valid non-negative integer run cap." : "Enter a valid non-negative dollar amount."}
+            {isRunCap
+              ? "Enter a valid non-negative integer run cap."
+              : percentMode
+                ? "Enter a whole number between 0 and 100."
+                : "Enter a valid non-negative dollar amount."}
           </p>
         ) : null}
       </CardContent>
